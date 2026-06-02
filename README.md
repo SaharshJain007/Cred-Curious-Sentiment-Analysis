@@ -1,2 +1,2 @@
 # Cred-Curious-Sentiment-Analysis
-An NLP sentiment analysis project for the #CREDcurious social media campaign.
+This repository contains the code file for the campaign analysis, a presentation to understand the project briefl as well as the dataset used. The data was collected by web scrapping Youtube, Facebook and Twitter.
