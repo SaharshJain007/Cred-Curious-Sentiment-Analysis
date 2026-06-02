@@ -1,0 +1,475 @@
+import ast
+from collections import Counter
+import math
+
+import matplotlib.pyplot as plt
+import networkx as nx
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import CountVectorizer
+from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+from wordcloud import WordCloud
+
+DATA_PATH = r"C:\Users\Dell\Downloads\CredCuriousDataset.xlsx"
+VIEWS_COL = "Views"
+HASHTAG_COL = "Hashtag Used"
+FOLLOWER_COL = "Followers/Subscribers"
+TYPE_COL = "Type"
+TEXT_COL = "Post Text"
+PLATFORM_COL = "Platform"
+USERNAME_COL = "Username"
+LIKES_COL = "Likes"
+REPLIES_COL = "Replies"
+SHARES_COL = "Shares"
+PARENT_TYPES = ["Parent Post", "Influencer Post"]
+VADER_POS_THRESH = 0.05
+VADER_NEG_THRESH = -0.05
+
+def safe_int(x):
+    try:
+        if pd.isna(x):
+            return np.nan
+        return int(x)
+    except Exception:
+        try:
+            return int(float(x))
+        except Exception:
+            return np.nan
+
+def parse_hashtag_field(x):
+    if pd.isna(x) or str(x).strip() in ['[]', '']:
+        return []
+    
+    # Convert to string and remove surrounding brackets if they exist
+    s = str(x).strip()
+    if s.startswith('[') and s.endswith(']'):
+        s = s[1:-1]
+    
+    # Split by comma to handle multiple hashtags
+    raw_tags = s.split(',')
+    
+    clean_tags = []
+    for tag in raw_tags:
+        # Remove single quotes, double quotes, and extra whitespace
+        t = tag.strip().strip("'").strip('"').strip()
+        if t:
+            # Standardize: you can choose to keep or remove the '#' here
+            # I recommend keeping it but ensuring it's not doubled
+            if not t.startswith('#'):
+                t = '#' + t
+            clean_tags.append(t)
+            
+    return clean_tags
+
+def compute_engagement(likes, replies, shares):
+    l = safe_int(likes) or 0
+    r = safe_int(replies) or 0
+    s = safe_int(shares) or 0
+    return int(l + r + s)
+
+xls = pd.read_excel(DATA_PATH, sheet_name=None)
+df_list = []
+
+# Custom words you want to exclude everywhere except VADER sentiment
+extra_stopwords = {"kunal", "bryan", "Kunal", "Bryan", "_x000d_"}
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
+custom_stopwords = set(ENGLISH_STOP_WORDS) | extra_stopwords
+for sheet_name, sheet_df in xls.items():
+    s = sheet_df.copy()
+    s["__sheet__"] = sheet_name
+    df_list.append(s)
+df = pd.concat(df_list, ignore_index=True, sort=False)
+df.columns = [c.strip() if isinstance(c, str) else c for c in df.columns]
+
+for col in [LIKES_COL, REPLIES_COL, SHARES_COL]:
+    if col in df.columns:
+        df[col] = df[col].apply(safe_int)
+    else:
+        df[col] = np.nan
+
+df[VIEWS_COL] = df.get(VIEWS_COL, np.nan).apply(safe_int)
+df[FOLLOWER_COL] = df.get(FOLLOWER_COL, np.nan).apply(safe_int)
+df[HASHTAG_COL] = df.get(HASHTAG_COL, "").apply(parse_hashtag_field)
+df["engagements"] = df.apply(lambda r: compute_engagement(r.get(LIKES_COL, 0), r.get(REPLIES_COL, 0), r.get(SHARES_COL, 0)), axis=1)
+
+analyzer = SentimentIntensityAnalyzer()
+def vader_scores(text):
+    if pd.isna(text):
+        text = ""
+    return analyzer.polarity_scores(str(text))
+vader_result_series = df[TEXT_COL].astype(str).apply(vader_scores)
+vader_df = pd.DataFrame(list(vader_result_series))
+df = pd.concat([df.reset_index(drop=True), vader_df.reset_index(drop=True)], axis=1)
+def vader_label(comp):
+    if comp >= VADER_POS_THRESH:
+        return "Positive"
+    if comp <= VADER_NEG_THRESH:
+        return "Negative"
+    return "Neutral"
+df["sentiment_label"] = df["compound"].apply(vader_label)
+
+# Assign parent_post_id using block logic: each Parent/Influencer row becomes a parent id; comments following it get assigned until next parent/influencer row
+parent_ids = []
+current_parent_id = None
+for idx, row in df.iterrows():
+    t = row.get(TYPE_COL, "")
+    if t in PARENT_TYPES:
+        current_parent_id = idx
+        parent_ids.append(current_parent_id)
+    elif t == "Comment":
+        parent_ids.append(current_parent_id)
+    else:
+        parent_ids.append(current_parent_id)
+df["parent_post_id"] = parent_ids
+
+# Prepare parent/influencer posts DataFrame (only parent types)
+parents = df[df[TYPE_COL].isin(PARENT_TYPES)].copy()
+parents_with_followers = parents[parents[FOLLOWER_COL].notna() & (parents[FOLLOWER_COL] > 0)].copy()
+parents_with_followers["engagements"] = parents_with_followers["engagements"].astype(float)
+parents_with_followers["followers"] = parents_with_followers[FOLLOWER_COL].astype(float)
+parents_with_followers["ER"] = parents_with_followers.apply(lambda r: r["engagements"] / r["followers"] if (not pd.isna(r["followers"]) and r["followers"]>0) else np.nan, axis=1)
+
+def views_proxy(row):
+    plat = str(row.get(PLATFORM_COL, "")).strip().lower()
+    if plat == "youtube":
+        v = row.get(VIEWS_COL)
+        return float(v) if not pd.isna(v) else np.nan
+    f = row.get(FOLLOWER_COL)
+    return 0.1 * float(f) if not pd.isna(f) else np.nan
+
+parents_with_followers["views_proxy"] = parents_with_followers.apply(views_proxy, axis=1)
+parents_with_followers["CTR_proxy"] = parents_with_followers.apply(lambda r: (r["engagements"] / r["views_proxy"]) if (not pd.isna(r["views_proxy"]) and r["views_proxy"]>0) else np.nan, axis=1)
+
+total_parent_engagements = parents_with_followers["engagements"].sum()
+parents_with_followers["SOV"] = parents_with_followers["engagements"].apply(lambda e: e / total_parent_engagements if total_parent_engagements>0 else np.nan)
+
+# Mean sentiment per parent: combine parent compound + mean compound of its own comments (equal weight)
+parents_with_followers["mean_sentiment_compound"] = np.nan
+for idx, p in parents_with_followers.iterrows():
+    pid = p["parent_post_id"]
+    if pid is None:
+        parents_with_followers.at[idx, "mean_sentiment_compound"] = p["compound"]
+        continue
+    comments_for_parent = df[(df["parent_post_id"] == pid) & (df[TYPE_COL] == "Comment")]
+    if len(comments_for_parent) > 0:
+        mean_comments = comments_for_parent["compound"].mean()
+        parents_with_followers.at[idx, "mean_sentiment_compound"] = float(np.mean([p["compound"], mean_comments]))
+    else:
+        parents_with_followers.at[idx, "mean_sentiment_compound"] = float(p["compound"])
+
+def view_to_engagement(row):
+    plat = str(row.get(PLATFORM_COL, "")).strip().lower()
+    if plat == "youtube":
+        eng = row.get("engagements", 0)
+        views = row.get(VIEWS_COL)
+        if not pd.isna(views) and eng > 0:
+            return float(views) / float(eng)
+    return np.nan
+
+parents_with_followers["V_to_E"] = parents_with_followers.apply(view_to_engagement, axis=1)
+
+# Influencer-level summary (use rows Type == 'Influencer Post' as influencers; also include any username present in influencer posts)
+influencer_posts = df[df[TYPE_COL] == "Influencer Post"].copy()
+influencer_posts = influencer_posts[influencer_posts[FOLLOWER_COL].notna() & (influencer_posts[FOLLOWER_COL] > 0)].copy()
+influencer_usernames = influencer_posts[USERNAME_COL].unique().tolist()
+
+influencer_summary_rows = []
+for uname in influencer_usernames:
+    posts = parents_with_followers[parents_with_followers[USERNAME_COL] == uname]
+    if posts.empty:
+        posts = influencer_posts[influencer_posts[USERNAME_COL] == uname]
+    total_followers = posts[FOLLOWER_COL].dropna().max() if len(posts)>0 else np.nan
+    total_engagements = posts["engagements"].sum() if len(posts)>0 else 0
+    mean_ER = posts["ER"].mean() if len(posts)>0 else np.nan
+    mean_sentiment = posts["mean_sentiment_compound"].mean() if len(posts)>0 else np.nan
+    total_views = posts[VIEWS_COL].sum(skipna=True) if VIEWS_COL in posts.columns else np.nan
+    mean_CTR = posts["CTR_proxy"].mean() if len(posts)>0 else np.nan
+    sov = total_engagements / total_parent_engagements if total_parent_engagements>0 else np.nan
+    influencer_summary_rows.append({
+        "username": uname,
+        "followers": total_followers,
+        "total_engagements": total_engagements,
+        "mean_ER": mean_ER,
+        "mean_sentiment": mean_sentiment,
+        "total_views": total_views,
+        "mean_CTR_proxy": mean_CTR,
+        "SOV": sov
+    })
+influencer_summary = pd.DataFrame(influencer_summary_rows).sort_values(by="total_engagements", ascending=False)
+
+# Thematic sentiment mapping (comments only). Top terms by sentiment using CountVectorizer
+comments = df[df[TYPE_COL] == "Comment"].copy()
+def remove_custom_words(text):
+    words = text.lower().split()
+    filtered = [w for w in words if w not in custom_stopwords]
+    return " ".join(filtered)
+
+comments["clean_text"] = comments[TEXT_COL].fillna("").astype(str).apply(remove_custom_words)
+
+
+def top_n_terms_by_sentiment(df_comments, sentiment_label, n_terms=20):
+    subset = df_comments[df_comments["sentiment_label"] == sentiment_label]
+    texts = subset["clean_text"].values
+    if len(texts) == 0:
+        return []
+    vect = CountVectorizer(stop_words=list(set(CountVectorizer(stop_words="english").get_stop_words()) | custom_stopwords), max_features=5000)
+    X = vect.fit_transform(texts)
+    freqs = X.sum(axis=0).A1
+    terms = vect.get_feature_names_out()
+    top_idx = freqs.argsort()[::-1][:n_terms]
+    return list(zip(terms[top_idx], freqs[top_idx]))
+
+top_positive_terms = top_n_terms_by_sentiment(comments, "Positive", 30)
+top_neutral_terms = top_n_terms_by_sentiment(comments, "Neutral", 30)
+top_negative_terms = top_n_terms_by_sentiment(comments, "Negative", 30)
+
+def generate_wordcloud_from_texts(texts, title=None):
+    text_blob = " ".join([t for t in texts if isinstance(t, str)])
+    if not text_blob.strip():
+        return
+    wc = WordCloud(width=800, height=400, background_color="white", stopwords=custom_stopwords).generate(text_blob)
+    plt.figure(figsize=(12, 6))
+    plt.imshow(wc, interpolation="bilinear")
+    plt.axis("off")
+    if title:
+        plt.title(title, fontsize=16)
+    plt.show()
+
+generate_wordcloud_from_texts(comments["clean_text"].values, "Overall Comments WordCloud")
+generate_wordcloud_from_texts(comments[comments["sentiment_label"]=="Positive"]["clean_text"].values, "Positive Comments WordCloud")
+generate_wordcloud_from_texts(comments[comments["sentiment_label"]=="Neutral"]["clean_text"].values, "Neutral Comments WordCloud")
+generate_wordcloud_from_texts(comments[comments["sentiment_label"]=="Negative"]["clean_text"].values, "Negative Comments WordCloud")
+
+plt.figure(figsize=(8, 5))
+df.boxplot(column="compound", by=PLATFORM_COL)
+plt.title("VADER compound score by Platform")
+plt.suptitle("")
+plt.xlabel("Platform")
+plt.ylabel("Compound sentiment")
+plt.show()
+
+platform_label_counts = df.groupby([PLATFORM_COL, "sentiment_label"]).size().unstack(fill_value=0)
+platform_label_counts.plot(kind="bar", stacked=True, figsize=(10, 6))
+plt.title("Sentiment label distribution by platform")
+plt.xlabel("Platform")
+plt.ylabel("Counts")
+plt.legend(title="Sentiment")
+plt.show()
+
+plt.figure(figsize=(8, 5))
+plt.hist(df["compound"].dropna(), bins=30)
+plt.title("Distribution of VADER compound scores (all data)")
+plt.xlabel("Compound score")
+plt.ylabel("Frequency")
+plt.show()
+
+all_hashtags = []
+for tags in df[HASHTAG_COL].values:
+    all_hashtags.extend([t.lower() for t in tags if isinstance(t, str)])
+hashtag_counts = Counter(all_hashtags)
+top_hashtags = hashtag_counts.most_common(20)
+if top_hashtags:
+    tags, counts = zip(*top_hashtags)
+    plt.figure(figsize=(10, 6))
+    plt.barh(tags[::-1], counts[::-1])
+    plt.title("Top Hashtags (all posts)")
+    plt.xlabel("Count")
+    plt.show()
+
+scatter_df = parents_with_followers.dropna(subset=["followers", "ER"])
+if not scatter_df.empty:
+    plt.figure(figsize=(8, 6))
+    plt.scatter(scatter_df["followers"], scatter_df["ER"])
+    plt.xscale("log")
+    plt.xlabel("Followers (log scale)")
+    plt.ylabel("Engagement Rate (engagements / followers)")
+    plt.title("Followers vs Engagement Rate (parent/influencer posts)")
+    plt.show()
+
+if not influencer_summary.empty:
+    topN = min(10, len(influencer_summary))
+    top_inf = influencer_summary.head(topN)
+    plt.figure(figsize=(10, 6))
+    plt.bar(top_inf["username"], top_inf["total_engagements"])
+    plt.xticks(rotation=45, ha="right")
+    plt.title("Top influencers by total engagements")
+    plt.ylabel("Total engagements")
+    plt.show()
+
+yt_parents = parents_with_followers[parents_with_followers[PLATFORM_COL].str.lower() == "youtube"]
+if not yt_parents.empty:
+    plt.figure(figsize=(8, 6))
+    plt.scatter(yt_parents[VIEWS_COL], yt_parents["engagements"])
+    plt.xscale("log")
+    plt.yscale("log")
+    plt.xlabel("Views (log scale)")
+    plt.ylabel("Engagements (log scale)")
+    plt.title("YouTube Views vs Engagements for parent posts")
+    plt.show()
+    plt.figure(figsize=(8, 5))
+    plt.hist(yt_parents["V_to_E"].dropna(), bins=20)
+    plt.title("View-to-Engagement ratio distribution (YouTube parent posts)")
+    plt.xlabel("Views / Engagements")
+    plt.ylabel("Frequency")
+    plt.show()
+
+def plot_top_terms(term_tuples, title="Top terms"):
+    if not term_tuples:
+        return
+    terms, freqs = zip(*term_tuples)
+    plt.figure(figsize=(10, 6))
+    plt.barh(terms[::-1], freqs[::-1])
+    plt.title(title)
+    plt.xlabel("Frequency")
+    plt.show()
+
+plot_top_terms(top_positive_terms[:20], "Top Positive Terms (Comments)")
+plot_top_terms(top_neutral_terms[:20], "Top Neutral Terms (Comments)")
+plot_top_terms(top_negative_terms[:20], "Top Negative Terms (Comments)")
+
+edges = []
+for pid in df["parent_post_id"].dropna().unique():
+    if pid is None:
+        continue
+    parent_row = df.loc[pid]
+    parent_author = parent_row.get(USERNAME_COL, None)
+    comments_for_parent = df[(df["parent_post_id"] == pid) & (df[TYPE_COL] == "Comment")]
+    for _, c in comments_for_parent.iterrows():
+        commenter = c.get(USERNAME_COL, None)
+        if commenter and parent_author and commenter != parent_author:
+            edges.append((commenter, parent_author))
+if edges:
+    G = nx.DiGraph()
+    G.add_edges_from(edges)
+    deg = dict(G.degree())
+    top_deg = sorted(deg.items(), key=lambda x: x[1], reverse=True)[:15]
+    top_nodes = [n for n, _ in top_deg]
+    subG = G.subgraph(top_nodes)
+    plt.figure(figsize=(10, 8))
+    pos = nx.spring_layout(subG, k=0.5)
+    nx.draw_networkx_nodes(subG, pos, node_size=400)
+    nx.draw_networkx_edges(subG, pos, arrowstyle="->", arrowsize=10)
+    nx.draw_networkx_labels(subG, pos, font_size=9)
+    plt.title("Interaction subgraph (top nodes)")
+    plt.axis("off")
+    plt.show()
+
+print("\nSample parent/influencer KPIs (first 10 rows):")
+print(parents_with_followers[[PLATFORM_COL, USERNAME_COL, "engagements", FOLLOWER_COL, "ER", "views_proxy", "CTR_proxy", "mean_sentiment_compound", "SOV", "V_to_E"]].head(10).to_string(index=False))
+
+print("\nInfluencer summary:")
+if influencer_summary.empty:
+    print("No influencer posts detected with follower counts.")
+else:
+    print(influencer_summary.to_string(index=False))
+
+RESULTS = {
+    "raw_df": df,
+    "parents_kpi": parents_with_followers,
+    "influencer_summary": influencer_summary,
+    "top_terms": {
+        "positive": top_positive_terms,
+        "neutral": top_neutral_terms,
+        "negative": top_negative_terms
+    }
+}
+
+# ============================
+# KPI COMPARISON ACROSS PLATFORMS
+# ============================
+
+# Aggregate the KPIs by platform
+kpi_platform = parents_with_followers.groupby(PLATFORM_COL).agg({
+    "ER": "mean",
+    "CTR_proxy": "mean",
+    "SOV": "mean",
+    "mean_sentiment_compound": "mean",
+    "V_to_E": "mean"
+}).reset_index()
+
+# Engagement Rate Comparison
+plt.figure(figsize=(10, 6))
+plt.bar(kpi_platform[PLATFORM_COL], kpi_platform["ER"])
+plt.title("Engagement Rate (ER) Across Platforms")
+plt.ylabel("ER (avg)")
+plt.xlabel("Platform")
+plt.xticks(rotation=45)
+plt.show()
+
+# CTR Proxy Comparison
+plt.figure(figsize=(10, 6))
+plt.bar(kpi_platform[PLATFORM_COL], kpi_platform["CTR_proxy"])
+plt.title("CTR Proxy Across Platforms")
+plt.ylabel("CTR Proxy (avg)")
+plt.xlabel("Platform")
+plt.xticks(rotation=45)
+plt.show()
+
+# Share of Voice Comparison
+plt.figure(figsize=(10, 6))
+plt.bar(kpi_platform[PLATFORM_COL], kpi_platform["SOV"])
+plt.title("Share of Voice Across Platforms")
+plt.ylabel("SOV")
+plt.xlabel("Platform")
+plt.xticks(rotation=45)
+plt.show()
+
+# Mean Sentiment Comparison
+plt.figure(figsize=(10, 6))
+plt.bar(kpi_platform[PLATFORM_COL], kpi_platform["mean_sentiment_compound"])
+plt.title("Average Sentiment Across Platforms")
+plt.ylabel("Mean Compound Sentiment")
+plt.xlabel("Platform")
+plt.xticks(rotation=45)
+plt.show()
+
+# View-to-Engagement Comparison (YouTube Only)
+yt_kpi = kpi_platform[kpi_platform[PLATFORM_COL].str.lower() == "youtube"]
+if not yt_kpi.empty:
+    plt.figure(figsize=(8, 5))
+    plt.bar(yt_kpi[PLATFORM_COL], yt_kpi["V_to_E"])
+    plt.title("YouTube View-to-Engagement Ratio")
+    plt.ylabel("Views / Engagement")
+    plt.xlabel("Platform")
+    plt.show()
+
+# ============================
+# GROUPED KPI BAR CHART (ALL PLATFORMS)
+# ============================
+
+# Prepare the KPI table
+kpi_platform = parents_with_followers.groupby(PLATFORM_COL).agg({
+    "ER": "mean",
+    "CTR_proxy": "mean",
+    "SOV": "mean",
+    "mean_sentiment_compound": "mean"
+}).reset_index()
+
+# Labels and KPI columns
+platforms = kpi_platform[PLATFORM_COL].tolist()
+kpi_names = ["ER", "CTR_proxy", "SOV", "mean_sentiment_compound"]
+
+# Extract data in matrix form (platform x KPI)
+kpi_values = kpi_platform[kpi_names].values
+
+# Number of platforms and KPIs
+num_platforms = len(platforms)
+num_kpis = len(kpi_names)
+
+# Bar width and positions
+bar_width = 0.2
+indices = np.arange(num_platforms)
+
+# Plot
+plt.figure(figsize=(12, 7))
+
+for i, kpi in enumerate(kpi_names):
+    plt.bar(indices + i * bar_width, kpi_platform[kpi], width=bar_width, label=kpi)
+
+plt.xticks(indices + bar_width * (num_kpis - 1) / 2, platforms, rotation=45)
+plt.title("KPI Comparison Across Platforms")
+plt.ylabel("KPI Value")
+plt.xlabel("Platform")
+plt.legend(title="KPI")
+plt.tight_layout()
+plt.show()
